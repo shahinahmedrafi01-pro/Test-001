@@ -17,6 +17,16 @@
 //     the bot's own HEALTH + HUNGER on it — both cards auto-delete after
 //     1 minute (a reply to a deleted card gets a mention notice), mention
 //     alerts (both directions), and join/leave owner pings.
+//   CHANGED 2026-12-02 (Rafi's order): join/leave owner pings OFF again
+//     (unstable network -> rejoin mention spam). Discord-side mention
+//     replies OFF entirely: listed users (owner + allowlist) get exactly
+//     two things — their message goes straight into the game and gets a
+//     ✅ react, nothing else, keywords or not. Mention alerts now come
+//     ONLY from in-game players, with forgiving keyword matching (Rafi's
+//     list: admin, rafi, rafi_prx, madara, madara_1ea — stretched calls
+//     like "Rafiii"/"Madaraaa" and small typing mistakes still count);
+//     Rafi's own in-game accounts never ping him. Chunk view distance
+//     set to 2 to cut Render bandwidth (5 GB/month cap).
 //   ADDED: the full Phase 2 PvP brain — custom combat loop, humanized
 //     120–250 ms reactions, crits, pearl-out rule, mace combo, spear
 //     Lunge, hotbar self-organization, and FULLY AUTOMATIC armor care
@@ -67,6 +77,48 @@ function sleep (ms) { return new Promise((r) => setTimeout(r, ms)) }
 log(`Login command configured: ${config.loginCommand ? 'YES' : 'NO (MC_LOGIN_CMD secret missing!)'}`)
 log(`Discord allowlist: ${config.discordAllowedIds.length} extra user(s) allowed in the bridge channel.`)
 log(`PvP whisper allowlist: ${config.pvpAllowlist.join(', ')}`)
+
+// Mention keywords (Rafi's list, 2026-12-02). Matching is forgiving on
+// purpose: stretched calls ("Rafiii", "RAAAAfi", "Madaraaa", "Madareee")
+// and small typing mistakes ("admn", "madra") still count — if a player
+// is calling Madara, Rafi or an admin, the alert fires. Method: split the
+// message into words, lowercase, drop underscores, squeeze repeated
+// letters ("madaraaa" -> "madara"), then exact-match, or allow one
+// letter of difference for the longer keywords.
+const MENTION_KEYWORDS = ['admin', 'rafi', 'rafi_prx', 'madara', 'madara_1ea']
+function normalizeMentionWord (w) {
+  return String(w).toLowerCase().replace(/_/g, '').replace(/(.)\1+/g, '$1')
+}
+function mentionEditDistance (a, b) {
+  const m = a.length; const n = b.length
+  if (Math.abs(m - n) > 1) return 2
+  const dp = []
+  for (let i = 0; i <= m; i++) dp.push([i])
+  for (let j = 1; j <= n; j++) dp[0][j] = j
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      )
+    }
+  }
+  return dp[m][n]
+}
+function hasMentionKeyword (text) {
+  const tokens = String(text || '').toLowerCase().split(/[^a-z0-9_]+/).filter(Boolean)
+  for (const token of tokens) {
+    const t = normalizeMentionWord(token)
+    if (!t) continue
+    for (const kw of MENTION_KEYWORDS) {
+      const k = normalizeMentionWord(kw)
+      if (t === k) return true
+      if (k.length >= 5 && mentionEditDistance(t, k) <= 1) return true
+    }
+  }
+  return false
+}
 
 // Health server for Render Web Service hosting: Render gives the service a
 // PORT and expects it to answer HTTP; UptimeRobot pings it to keep the free
@@ -121,7 +173,12 @@ function startBot () {
     host: config.host,
     port: config.port,
     username: config.username,
-    version: false // auto-detect server version
+    version: false, // auto-detect server version
+    // Chunk view distance 2 (Rafi's order 2026-12-02): the bot asks the
+    // server for only 2 chunks around itself, which cuts chunk + entity
+    // traffic a lot — Render's free bandwidth cap is 5 GB/month. The
+    // server can still send less, never more than its own cap.
+    viewDistance: 2
   })
   brain = attachPvpBrain(bot, { reactionMinMs: 120, reactionMaxMs: 250 })
 
@@ -142,13 +199,8 @@ function startBot () {
     log(`Spawned. Server version: ${bot.version}`)
     failCount = 0
     lastLoginSent = 0
-    // join notification (10-min cooldown so reconnect loops don't spam pings)
-    const nowJ = Date.now()
-    if (nowJ - lastJoinPingAt > 10 * 60 * 1000) {
-      lastJoinPingAt = nowJ
-      pingOwner('🔔 Madara has joined the Minecraft server!')
-      log('Sent join notification to Discord.')
-    }
+    // Join/leave owner pings are OFF (Rafi's order 2026-12-02): on an
+    // unstable network the bot rejoins often and every rejoin pinged him.
     setTimeout(sendLogin, 4000)
     // retry login a few times in case the auth plugin was slow
     setTimeout(sendLogin, 12000)
@@ -174,10 +226,10 @@ function startBot () {
 
   // Raw-message fallback: some servers use custom chat formats that
   // mineflayer's 'chat' event doesn't parse. This keeps the login-prompt
-  // detection, the whisper control (Essentials-style /msg formats) and the
-  // Discord relay working on those servers too. NO mention alerts and NO
-  // whisper owner-pings in the merged build — whispers are either PvP
-  // commands or dropped silently.
+  // detection, the whisper control (Essentials-style /msg formats), the
+  // in-game mention alert and the Discord relay working on those servers
+  // too. NO whisper owner-pings in the merged build — whispers are either
+  // PvP commands or dropped silently.
   bot.on('messagestr', (msgStr, _pos, _orig, sender) => {
     try {
       const s = (msgStr || '').trim()
@@ -207,10 +259,16 @@ function startBot () {
       if (/wrong password|incorrect password|not registered|login failed/i.test(s)) {
         log('AuthMe says the login failed (wrong password?). Check the MC_LOGIN_CMD secret.')
       }
-      // Madara/Rafi/Admin mention alert for in-game chat: ping the owner on
-      // Discord. Requires a known player sender so join/leave/system
-      // messages can't false-trigger. 5-minute cooldown: no mention spam.
-      if (config.discordOwnerId && senderName && /madara|rafi|admin/i.test(s)) {
+      // Mention alert for in-game chat: ping the owner on Discord.
+      // Forgiving keyword matching (see hasMentionKeyword): stretched
+      // calls and small typing mistakes still count. Requires a known
+      // player sender so join/leave/system messages can't false-trigger
+      // (the bot's own messages already returned above). 5-minute
+      // cooldown: no mention spam. Rafi's own in-game accounts never
+      // ping him (2026-12-02).
+      const isOwnerMcAccount = senderName &&
+        config.pvpAllowlist.some((n) => n.toLowerCase() === senderName.toLowerCase())
+      if (config.discordOwnerId && senderName && !isOwnerMcAccount && hasMentionKeyword(s)) {
         const nowM = Date.now()
         if (nowM - lastMcMentionPingAt > 5 * 60 * 1000) {
           lastMcMentionPingAt = nowM
@@ -417,9 +475,7 @@ function scheduleReconnect () {
 /* ---------- Discord bridge (chat relay + #bot-panel) ---------- */
 let discordClient = null
 let discordChannel = null
-let lastMadaraPingAt = 0 // anti-spam cooldown for Discord-side Madara mention alerts
 let lastMcMentionPingAt = 0 // anti-spam cooldown for in-game (MC) mention alerts
-let lastJoinPingAt = 0 // anti-spam cooldown for join notifications
 
 function sanitize (s) {
   return String(s).replace(/@/g, '@\u200b') // stop @everyone / @here pings
@@ -427,19 +483,6 @@ function sanitize (s) {
 function sendToDiscord (text) {
   if (!discordChannel) return
   discordChannel.send(String(text).slice(0, 1900)).catch(() => {})
-}
-// Mention the owner on Discord (fire-and-forget).
-function pingOwner (text) {
-  if (!config.discordOwnerId) return
-  sendToDiscord(`<@${config.discordOwnerId}> ${text}`)
-}
-// Awaitable version for shutdown paths where the process is about to exit.
-async function pingOwnerAsync (text) {
-  if (!config.discordOwnerId || !discordChannel) return false
-  try {
-    await discordChannel.send(`<@${config.discordOwnerId}> ${text}`.slice(0, 1900))
-    return true
-  } catch (e) { return false }
 }
 
 // Turn HavenCraft-style "RANK name » message" into clean "<name> message".
@@ -891,19 +934,11 @@ async function startDiscord () {
       if (msg.reference && msg.reference.messageId && deletedCardIds.has(msg.reference.messageId)) {
         await msg.reply(`<@${msg.author.id}> That card was auto-deleted after 1 minute — send the command again for a fresh one.`).catch(() => {})
       }
-      // Madara/Admin mention alert: anyone typing "madara"/"madara_1ea"/
-      // "admin" pings the owner. Checked before the allowlist gate so
-      // other people can call for him too (restored 2026-11-21).
-      const contentLower = (msg.content || '').toLowerCase()
-      if (config.discordOwnerId && (contentLower.includes('madara') || contentLower.includes('admin'))) {
-        const now = Date.now()
-        if (now - lastMadaraPingAt > 5 * 60 * 1000) { // 5-min cooldown against ping spam
-          lastMadaraPingAt = now
-          await msg.reply(`<@${config.discordOwnerId}> — someone mentioned Madara! 👀`).catch(() => {})
-          log('Madara mention alert sent.')
-        }
-        return // call-outs are not relayed to the game
-      }
+      // No Discord-side mention replies (Rafi's order 2026-12-02): listed
+      // users (owner + allowlist) get exactly two things — their message
+      // goes straight into the game and gets a ✅ react. Keywords in a
+      // Discord message change nothing. Mention alerts come only from
+      // in-game players (see the MC chat handler).
       // Owner + allowlist only for everything else.
       if (!isAllowedPanelUser(msg.author.id, config)) return
       const parsed = parsePanelCommand(msg.content)
@@ -958,22 +993,16 @@ process.on('uncaughtException', (err) => {
   scheduleReconnect()
 })
 
-// Graceful shutdown: notify the owner on Discord first (join/leave
-// pings restored 2026-11-21), then exit. Capped at 5s so a slow Discord
-// can't hang the shutdown.
+// Graceful shutdown: just quit cleanly. (The leave owner ping was turned
+// OFF 2026-12-02 — rejoin/leave mention spam on an unstable network.)
 let sigtermHandled = false
 process.on('SIGTERM', () => {
   if (sigtermHandled) return
   sigtermHandled = true
-  log('SIGTERM received: shutting down. Sending leave notification...')
-  const timeout = new Promise((resolve) => setTimeout(() => resolve(false), 5000))
-  Promise.race([pingOwnerAsync('⚠️ Madara is leaving the Minecraft server!'), timeout])
-    .catch(() => {})
-    .finally(() => {
-      try { if (bot) bot.quit('Shutting down') } catch (e) {}
-      try { if (discordClient) discordClient.destroy() } catch (e) {}
-      process.exit(0)
-    })
+  log('SIGTERM received: shutting down.')
+  try { if (bot) bot.quit('Shutting down') } catch (e) {}
+  try { if (discordClient) discordClient.destroy() } catch (e) {}
+  process.exit(0)
 })
 
 if (require.main === module) {
