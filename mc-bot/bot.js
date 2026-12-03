@@ -46,7 +46,7 @@ const {
 } = require('./lib/panel-commands')
 
 const config = {
-  host: process.env.MC_HOST || 'mc.havencraft.pro',
+  host: process.env.MC_HOST || 'mc.hvnbd.net',
   port: parseInt(process.env.MC_PORT || '2566', 10),
   username: process.env.MC_USER || 'Madara_1ea',
   loginCommand: (process.env.MC_LOGIN_CMD || '').trim(),
